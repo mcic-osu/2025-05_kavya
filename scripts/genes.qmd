@@ -1,0 +1,352 @@
+---
+title: "Gene trees"
+author: "Jelmer Poelstra"
+date: today
+format:
+  html:
+    self-contained: true
+    cache: false
+    code-fold: true
+    number-sections: true
+    number-depth: 2
+    toc: true
+    fig-dpi: 300
+    df-print: kable
+    grid:
+      body-width: 800px
+knitr:
+  opts_chunk:
+    message: FALSE
+    out.width: "90%"
+    R.options: 
+      knitr.table.html.attr: "quarto-disable-processing=true"
+execute: 
+  warning: false
+editor_options: 
+  chunk_output_type: console
+---
+
+<br>
+
+-------
+
+## Methods & misc. results
+
+- Code for the methods mentioned below that is not included in this document
+  (which only has R code) can be found in:
+  `/fs/ess/PAS0471/jelmer/assist/00_misc/2025-05_kavya/run/run_RBBH.md`.
+
+- Since the 6 focal genes had Ensembl / Phytozome gene IDs (`Glyma`-style),
+  I first identified the corresponding genes in the NCBI files using BLAST
+  against the NCBI genomes
+  (`GCF_000004515.6` for _G. max_, `GCF_004193775.1` for _G. sojae_).
+
+- In the process, I realized that one of the genes (`Glyma.18G271200.1` / 
+  `LOC102662273` is a pseudogene and does not have a protein sequence).
+  
+- I separately ran both a protein(amino acid)-based and a nucletotide-based
+  Reciprocal Best Blast Hit (RBBH) analysis.
+  In both cases,
+  only some of the genes had a RBBH while for others the best BLAST hit was not reciprocal,
+  suggesting that this set of genes may have complicated relationships that should
+  be investigated using other orthology approaches and phylogenetic trees.
+
+- I ran Orthofinder to define orthogroups among all proteins in the two genomes,
+  and then selected all genes that were included in the orthogroups that contained
+  the focal 5 genes (the pseudogene could not be included here).
+
+- I added an outgroup gene by BLASTing the `XP_014626371.3` (`Glyma.18G270700.1`)
+  protein sequence against the _G. max_ (i.e. "it's own") proteome.
+  _**This turned up a bunch more similar genes named `receptor-like protein kinase FERONIA`**_
+  _**or similar that should also be included if a comprehensive phylogenetic overview**_
+  _**of this group of genes is needed**._
+  But for the outgroup purpose, I selected a substantially more dissimilar protein
+  (52.749% vs >=66% for the better BLAST hits, many but not all of which are
+  included here): `XP_003531868.1`.
+
+- I then used this set of genes to create a protein-based phylogenetic tree
+  with IQ-tree, using the outgroup to root the tree.
+
+- I also extracted the nucleotide sequences for each full gene,
+  and created an equivalent nucleotide-based phylogenetic tree with IQ-tree.
+  This tree also includes the pseudogene.
+
+```{r}
+# -- Setup
+
+# Load packages
+library(ggtree)
+library(tidyverse)
+library(here)
+library(ggsci)
+library(ggnewscale)
+library(ape)
+
+# Define the input files
+tree_prot_file <- here("results/RBBH/orthotree_all_prot/all_OGs_aln.treefile")
+tree_nuc_file <- here("results/RBBH/orthotree_all_nuc/all_OGs_aln.treefile")
+gene_lookup_file <- here("results/RBBH/find_genes/IDs_CDS.tsv")
+ortho_file <- here("results/RBBH/orthofinder/focal_orthogroups.tsv")
+gff_gmax_file <- here("results/RBBH/genomes/GCF_000004515.6.gff")
+gff_gsoj_file <- here("results/RBBH/genomes/GCF_004193775.1.gff")
+
+# Define the output files
+outdir <- here("results/RBBH/tree_plots")
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+tree_file_prot <- here(outdir, "protein_tree.png")
+tree_file_nuc <- here(outdir, "nucleotide_tree.png")
+```
+
+```{r}
+# -- Read the input files
+
+# Read the gene lookup file
+cols <- c("gene_ncbi_gmax", "protein", "gene_ensembl_gmax")
+gene_lookup_init <- read_tsv(
+  gene_lookup_file,
+  col_names = cols,
+  show_col_types = FALSE
+  )
+
+# Read the orthogroup file
+cols <- c("OG", "proteins", "proteins2")
+ortho_init <- read_tsv(ortho_file, col_names = cols, show_col_types = FALSE)
+
+# Read the GTF files
+gff_gmax_init <- ape::read.gff(gff_gmax_file, GFF3 = TRUE) |> tibble()
+gff_gsoj_init <- ape::read.gff(gff_gsoj_file, GFF3 = TRUE) |> tibble()
+```
+
+```{r}
+# -- General data processing
+
+# Genome ID lookup
+genome_lookup <- tibble(
+  genome = c("GCF_000004515.6", "GCF_004193775.1"),
+  species = c("G. max", "G. sojae")
+)
+
+# Add the pseudogene and outgroup gene to the gene lookup
+gene_lookup <- gene_lookup_init |>
+  add_row(
+    gene_ncbi_gmax = "LOC102662273",
+    protein = "LOC102662273",
+    gene_ensembl_gmax = "Glyma.18G271200.1"
+  )
+
+# Orthogroups
+ortho <- ortho_init |>
+  mutate(
+    proteins = paste(proteins, proteins2),
+    proteins = gsub(",", "", proteins)
+    ) |>
+  select(-proteins2) |>
+  separate_longer_delim(proteins, delim = " ") |>
+  rename(protein = proteins)
+
+# GFF
+gff_gmax <- gff_gmax_init |>
+  filter(type == "CDS") |>
+  select(attributes) |>
+  mutate(
+    gene = sub(".*gene=([^;]+).*", "\\1", attributes),
+    protein = sub(".*protein_id=([^;]+).*", "\\1", attributes),
+    description = sub(".*product=([^;]+).*", "\\1", attributes)
+  ) |>
+  distinct(protein, .keep_all = TRUE) |>
+  mutate(description = sub(" isoform.*", "", description)) |>
+  select(gene, protein, description)
+
+gff_gsoj <- gff_gsoj_init |>
+  filter(type == "CDS") |>
+  select(attributes) |>
+  mutate(
+    gene = sub(".*gene=([^;]+).*", "\\1", attributes),
+    protein = sub(".*protein_id=([^;]+).*", "\\1", attributes),
+    description = sub(".*product=([^;]+).*", "\\1", attributes)
+  ) |>
+  distinct(protein, .keep_all = TRUE) |>
+  mutate(description = sub(" isoform.*", "", description)) |>
+  select(gene, protein, description)
+
+gff_both <- bind_rows(gff_gmax, gff_gsoj)
+```
+
+<br>
+
+## Protein tree
+
+- The second column has the orthogroups (`OG0001639` etc.) that genes were assigned
+  to by Orthofinder.
+
+```{r}
+# -- Data pre-processing for the protein tree
+
+# Read the protein tree file
+tree_prot <- read.tree(tree_prot_file)
+
+# Get the size of the tree along the x-axis
+tree_size_prot <- sum(tree_prot$edge.length)
+
+# Root the tree
+root_tip <- "GCF_000004515.6_XP_014620763.1"
+tree_prot <- ape::root(tree_prot, outgroup = root_tip, resolve.root = TRUE)
+
+# Build annotation dataframe
+annot_prot <- tibble(
+  tiplab = tree_prot$tip.label,
+  genome = sub("_[XN]P_.*", "", tiplab),
+  protein = sub(".*([XN]P_.*)", "\\1", tiplab)
+) |>
+  mutate(genome = sub("_([0-9])$", ".\\1", genome)) |>
+  left_join(genome_lookup, by = "genome") |>
+  left_join(gene_lookup, by = "protein") |>
+  left_join(ortho, by = "protein") |>
+  left_join(gff_both, by = "protein")
+```
+
+```{r, fig.height=7}
+# Plot the tree
+ggtree(tree_prot, layout = "rectangular") %<+% annot_prot +
+  geom_tiplab(
+    aes_string(color = "species", label = "protein"),
+    align = TRUE,
+    offset = 0.02,
+    size = 3,
+    fontface = "bold"
+    ) +
+  ggsci::scale_color_npg() +
+  # Add orthogroups:
+  ggnewscale::new_scale_color() +
+  geom_tiplab(
+    aes_string(color = "OG", label = "OG"),
+    align = TRUE,
+    linesize = 0,
+    offset = 0.5,
+    size = 3,
+    fontface = "italic"
+    ) +
+  ggsci::scale_color_jco() +
+  guides(color = "none") +
+  # Add Glyma gene IDs:
+  geom_tiplab(
+    aes_string(label = "gene_ensembl_gmax"),
+    align = TRUE,
+    linesize = 0,
+    offset = 0.85,
+    size = 3,
+    fontface = "italic"
+    ) +
+  # Add tip-points:
+  geom_tippoint(aes_string(fill = "genome"), size = 3, shape = 21) +
+  ggsci::scale_fill_npg() +
+  guides(fill = "none") +
+  # Draw a root edge:
+  geom_rootedge(rootedge = tree_size_prot / 50) +
+  # Add bootstrap supports:
+  geom_text2(
+    aes(subset = !isTip, label = label),
+    color = "grey50",
+    size = 3,
+    nudge_y = 0.25,
+    nudge_x = -(tree_size_prot / 55)
+  ) +
+  # Formatting:
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(0.3, 4, 0.3, 0.3, "cm")) +
+  theme(
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+ggsave(tree_file_prot, width = 7, height = 7)
+```
+
+<br>
+
+## Nucleotide tree
+
+- The second column has the orthogroups (`OG0001639` etc.) that genes were assigned
+  to by Orthofinder.
+  
+```{r}
+# -- Data pre-processing for the nucleotide tree
+
+# Read the nucleotide tree file
+tree_nuc <- read.tree(tree_nuc_file)
+
+# Get the size of the tree along the x-axis
+tree_size_nuc <- sum(tree_nuc$edge.length)
+
+# Root the tree
+root_tip <- "GCF_000004515.6_XP_014620763.1"
+tree_nuc <- ape::root(tree_nuc, outgroup = root_tip, resolve.root = TRUE)
+
+# Build annotation dataframe
+annot_nuc <- tibble(
+  tiplab = tree_nuc$tip.label,
+  genome = sub("_(XP.*|NP.*|LOC.*)", "", tiplab),
+  protein = sub(".*(XP.*|NP.*|LOC.*)", "\\1", tiplab)
+) |>
+  mutate(genome = sub("_([0-9])$", ".\\1", genome)) |>
+  left_join(genome_lookup, by = "genome") |>
+  left_join(gene_lookup, by = "protein") |>
+  left_join(ortho, by = "protein")
+```
+
+```{r, fig.height=7}
+# Plot the tree
+ggtree(tree_nuc, layout = "rectangular") %<+% annot_nuc +
+  geom_tiplab(
+    aes_string(color = "species", label = "protein"),
+    align = TRUE,
+    offset = 0.02,
+    size = 3,
+    fontface = "bold"
+    ) +
+  ggsci::scale_color_npg() +
+  # Add orthogroups:
+  ggnewscale::new_scale_color() +
+  geom_tiplab(
+    aes_string(color = "OG", label = "OG"),
+    align = TRUE,
+    linesize = 0,
+    offset = 0.5,
+    size = 3,
+    fontface = "italic"
+    ) +
+  ggsci::scale_color_jco() +
+  guides(color = "none") +
+  # Add Glyma gene IDs:
+  geom_tiplab(
+    aes_string(label = "gene_ensembl_gmax"),
+    align = TRUE,
+    linesize = 0,
+    offset = 0.85,
+    size = 3,
+    fontface = "italic"
+    ) +
+  # Add tip-points:
+  geom_tippoint(aes_string(fill = "genome"), size = 3, shape = 21) +
+  ggsci::scale_fill_npg() +
+  guides(fill = "none") +
+  # Draw a root edge:
+  geom_rootedge(rootedge = tree_size_nuc / 50) +
+  # Add bootstrap supports:
+  geom_text2(
+    aes(subset = !isTip, label = label),
+    color = "grey50",
+    size = 3,
+    nudge_y = 0.25,
+    nudge_x = -(tree_size_nuc / 50)
+  ) +
+  # Formatting:
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(0.3, 4, 0.3, 0.3, "cm")) +
+  theme(
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+ggsave(tree_file_nuc, width = 7, height = 7)
+```
